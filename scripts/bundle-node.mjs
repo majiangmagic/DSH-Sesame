@@ -1,12 +1,12 @@
-﻿/**
- * 把当前这个 node.exe 复制到 node-bundle/node/，供 electron-builder 的 extraFiles 打进包。
+/**
+ * 选择兼容 dsh 的较新 Node，放到 node-bundle/node/，供 electron-builder 打进包。
  *
- * 落点是 <安装目录>/node/node.exe —— 正是 src/main/platform/runtime.ts 的第三条解析路径
+ * 落点是 <安装目录>/node/node.exe —— 正是 src/main/platform/runtime.ts 的包内解析路径
  * （`join(root, 'node', 'node.exe')`，kind: 'bundled'）。放进去就自动生效，不用改运行时代码。
  *
- * 为什么复制"当前运行的这个 node"而不是去找系统的：
- *   ① 它一定是个真正的 node.exe（Microsoft Store 版是转发壳，不能用来跑 dsh）
- *   ② 版本不用猜，就是这个
+ * 只比较当前构建 Node 和已随包的 Node，不扫描 PATH：
+ *   ① 两者都必须能运行并满足 dsh 的版本要求
+ *   ② 保留其中较新的兼容版本，避免旧构建环境覆盖新运行时
  *
  * 产物目录 node-bundle/ 在 .gitignore 里 —— 88 MB 的二进制不该进 git 历史。
  */
@@ -26,33 +26,58 @@ if (!existsSync(src)) {
   process.exit(1)
 }
 
-// 确认它真的是个 node（而不是某个转发壳）
-let version = ''
-try {
-  version = execFileSync(src, ['--version'], { encoding: 'utf8', timeout: 10000 }).trim()
-} catch (e) {
-  console.error(`当前这个可执行文件不是可用的 node：${src}`)
-  console.error(String(e))
-  process.exit(1)
-}
-if (!/^v\d+\./.test(version)) {
-  console.error(`版本输出不像 node：${JSON.stringify(version)}`)
-  process.exit(1)
-}
-
 // Electron 的 V8 指纹不被 dsh 接受，所以这里必须是真 node —— 顺带挡一下自己
 if (src.toLowerCase().includes('electron')) {
   console.error('当前运行在 Electron 里，不能拿它当 node 用（dsh 会拒绝它的 V8 指纹）。')
   process.exit(1)
 }
 
+// dsh 0.3 的 engines.node 范围：^24.22.3 || >=26.13.1。
+// 旧版不能启动 dsh，因此构建时只能选兼容版本，并保留已有的较新随包版本。
+const candidates = [
+  { path: src, version: readNodeVersion(src) },
+  { path: dest, version: existsSync(dest) ? readNodeVersion(dest) : null }
+].filter((candidate) => candidate.version !== null && supportsDsh(candidate.version))
+
+if (candidates.length === 0) {
+  console.error('找不到兼容 dsh 0.3 的 Node。需要 ^24.22.3 或 >=26.13.1。')
+  console.error(`当前 Node：${readNodeVersion(src) ?? '不可用'}（${src}）`)
+  console.error(`随包 Node：${existsSync(dest) ? readNodeVersion(dest) ?? '不可用' : '不存在'}（${dest}）`)
+  process.exit(1)
+}
+
+candidates.sort((a, b) => compareVersions(a.version, b.version))
+const selectedNode = candidates[candidates.length - 1]
+const version = selectedNode.version
+
+// 发布前验证随包压缩工具，缺失或不可执行即停止构建。
+const zstd = join(ROOT, 'resources', 'runtime', 'zstd.exe')
+if (!existsSync(zstd)) throw new Error('缺少内置 Zstandard：' + zstd)
+console.log(execFileSync(zstd, ['--version'], { encoding: 'utf8', timeout: 10000 }).trim())
+
 mkdirSync(destDir, { recursive: true })
-copyFileSync(src, dest)
+if (selectedNode.path !== dest) copyFileSync(selectedNode.path, dest)
 const size = statSync(dest).size / 1024 / 1024
 console.log(`  已内置 Node ${version}`)
-console.log(`  来源  ${src}`)
+console.log(`  来源  ${selectedNode.path}`)
 console.log(`  落点  ${dest}`)
 console.log(`  大小  ${size.toFixed(1)} MB`)
+
+function readNodeVersion(path) {
+  try {
+    const version = execFileSync(path, ['--version'], { encoding: 'utf8', timeout: 10000 }).trim()
+    return /^v\d+\.\d+\.\d+$/.test(version) ? version : null
+  } catch {
+    return null
+  }
+}
+
+function supportsDsh(version) {
+  return (
+    (compareVersions(version, 'v24.22.3') >= 0 && compareVersions(version, 'v25.0.0') < 0) ||
+    compareVersions(version, 'v26.13.1') >= 0
+  )
+}
 
 /*
  * 顺带把 7za.exe 放进同一个目录（运行时的 <应用目录>/node/7za.exe）。

@@ -7,7 +7,7 @@
 | --- | --- | --- |
 | [boot.ts](boot.ts) | **启动原语**：`bootArgs` / `envFor` / `killTree` / `READY_RE` | control、control/diagnose |
 | [paths.ts](paths.ts) | 数据根目录、版本池路径、旧数据迁移 | 5 个领域 |
-| [runtime.ts](runtime.ts) | 解析真正的 `node.exe`（`SESAME_NODE` → PATH → 包内自带） | control、plugins、diagnose |
+| [runtime.ts](runtime.ts) | 解析真正的 `node.exe`（`SESAME_NODE` 显式覆盖 → 包内自带） | control、plugins、diagnose |
 | [dshHome.ts](dshHome.ts) | `~/.dsh` 与 profile 目录 | 6 个模块 |
 | [settings.ts](settings.ts) | 启动器设置的**原始读写**（JSON 文件、开机自启） | 7 个模块 |
 | [registry.ts](registry.ts) | npm registry 客户端（拉 dsh 的 packument） | versions、plugins |

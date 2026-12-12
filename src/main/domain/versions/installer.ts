@@ -15,8 +15,7 @@ import { VERSION_RE } from './versions'
  * 再让 npm 把 `@deepseek-ai/dsh@<版本>` 装进去。写成私有清单 + 不生成 lockfile，是为了让每个
  * 版本目录自包含、可整份删除重建。
  *
- * **node / npm 一律从 PATH 找**，不自带运行时。同类做法也有在应用目录下自带一份 node 的，
- * 用它会让本应用隐式依赖那个目录；用户在 PATH 上没有 node 时报错即可，不偷偷借用。
+ * dsh 版本安装使用包内 Node 和 pnpm，不依赖用户机器上的 Node 或包管理器。
  */
 
 /** 安装/卸载过程中的粗粒度进度，用来给界面反馈 */
@@ -46,17 +45,7 @@ interface NpmCommand {
 }
 
 /**
- * 定位包管理器。**内置 node 优先**，其次才是 PATH。
- *
- * 为什么强制优先内置：自带的是随包发布的、我们验证过的版本；PATH 上那个完全不可控
- * （实测有台机器上的 node 不接受 `--use-system-ca`，整个 dsh 起不来）。
- * 既然带了运行时，就不该把"能不能跑"交给用户环境。
- *
- * 顺序（包管理器尽量保持 npm，避免把版本池的布局换成 pnpm 那套）：
- *   1. 内置 node + PATH 上的 `npm-cli.js` —— node 用内置，npm 保持原样
- *   2. 内置 node + 内置 pnpm —— PATH 上没有 npm 时
- *   3. PATH 上的 node + 同级 `npm-cli.js` —— 内置运行时缺失（不该发生）
- *   4. PATH 上的 npm
+ * 定位包管理器。只使用随包提供的 Node 和 pnpm，避免依赖用户机器上的安装。
  */
 function resolveNpm(): NpmCommand | { error: string } {
   /*

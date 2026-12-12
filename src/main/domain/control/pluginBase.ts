@@ -1,52 +1,19 @@
 /**
- * 插件**母版**：初始化、状态查询、克隆到目标 profile。
- *
- * ## 它解决什么
- *
- * 以前 web 与桌面端各有一份插件（`~/.dsh/profiles/web` 与 `.../desktop`），两份独立演进：
- * 你在 web 装的插件桌面端不知道，反过来也一样 —— `check:mirror` 长期飘红就是这件事的症状。
- * 启动桌面端时为了"对齐"，还要把 web 的插件**逐个 remove + add** 重装一遍，
- * 8 个插件 = 16 次 pnpm 往返 ≈ 2~3 分钟。
- *
- * 现在改成：**插件只有一个写入点（母版），profile 都是它的副本**。
- *
- *     <数据根>/plugins            母版：装 / 升 / 卸 / 开关都在这里做（pnpm 只在这里跑）
- *            │
- *            ├──克隆──▶ profiles/web       每次启动前重建（同盘硬链接，秒级）
- *            └──克隆──▶ profiles/desktop
- *
- * ## 为什么克隆而不是重装
- *
- * profile 用的是 pnpm 的 isolated 布局（`node_modules/<pkg>` 是指向 `.pnpm/…` 的符号链接），
- * 所以整棵 `node_modules` **必须一起搬**，单搬一个包会断链。搬的方式：
- *
- *   · 同盘 → `linkSync` 硬链接：几秒完成，**不额外占磁盘**；
- *   · 跨盘 → `copyFileSync` 兜底。
- *
- * 母版与 profile 共享 inode 是安全的：profile 只在启动时被读，dsh 的写入（reconcile
- * `dsh.profile.bundles`、改补丁层）都发生在下一次克隆之前，会被整体覆盖掉。
- *
- * ## 为什么每次启动都要克隆
- *
- * 因为 dsh 会往 profile 里写东西。副本不保存任何状态、每次重建，才能保证"副本 == 母版"。
- * 一次克隆只要秒级，不值得为省它去维护增量同步的复杂度。
+ * 插件母版：初始化、状态查询、完整复制到目标 profile。
+ * 每次实际启动前重建 node_modules，普通文件独立复制，不共享文件内容。
+ * pnpm 的符号链接布局随目录一起复制。
  */
-import { createHash } from 'node:crypto'
 import {
-  copyFileSync,
   existsSync,
-  linkSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  readlinkSync,
   rmSync,
   statSync,
-  symlinkSync,
   writeFileSync
 } from 'node:fs'
 import { cp, copyFile, rm } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { join } from 'node:path'
 import { profileDir } from '../../platform/dshHome'
 import { pluginBaseDir } from '../../platform/paths'
 import { patchPathOf } from '../plugins/pluginState'
@@ -69,13 +36,10 @@ const MARKER = '.sesame-base.json'
  * 超时不等于取消（`cp` 不能中途取消），后台可能还在写；但界面不会无限等。
  */
 
-/** 克隆完成后写到目标 profile 里的指纹，用来判断"母版没变，不用再复制" */
-const CLONE_MARK = '.sesame-clone.json'
-
 /**
  * 同步时**跳过**的条目。
  *
- * · `node_modules` —— 单独整棵处理（体量大、要按盘符选硬链接或复制）
+ * · `node_modules` —— 单独整棵处理（每次完整复制）
  * · `*.lock` —— dsh 的 profile 写锁，跟着复制过去会让目标端以为有人在写
  * · `.sesame-*` —— 启动器自己的标记/指纹文件，属于目标端自己的状态
  */
@@ -140,51 +104,6 @@ export function baseStatus(): BaseStatus {
     source: marker?.source ?? '',
     at: marker?.at ?? '',
     plugins: basePluginCount(dir)
-  }
-}
-
-/**
- * 克隆一棵目录树：文件优先硬链接，失败（跨盘 / 权限）退回复制。
- *
- * 符号链接按原样重建 —— pnpm 的 `.pnpm` 布局里 `node_modules/<pkg>` 就是链接，
- * 落到实体文件会丢掉 `node_modules/.pnpm` 的复用结构。
- */
-function cloneTree(
-  src: string,
-  dst: string,
-  stats: { files: number; linked: number; copied: number; bytes: number }
-): void {
-  for (const entry of readdirSync(src, { withFileTypes: true })) {
-    const from = join(src, entry.name)
-    const to = join(dst, entry.name)
-
-    if (entry.isSymbolicLink()) {
-      const link = readlinkSync(from)
-      try {
-        // Windows 上 pnpm 用的是 junction（readlink 返回绝对路径）；相对链接保持相对
-        symlinkSync(link, to, isAbsolute(link) ? 'junction' : 'dir')
-      } catch {
-        // 重建不了就跳过：这个包会少一个入口，下面的校验能发现
-      }
-      continue
-    }
-
-    if (entry.isDirectory()) {
-      mkdirSync(to, { recursive: true })
-      cloneTree(from, to, stats)
-      continue
-    }
-
-    const size = statSync(from).size
-    try {
-      linkSync(from, to)
-      stats.linked += 1
-    } catch {
-      copyFileSync(from, to)
-      stats.copied += 1
-    }
-    stats.files += 1
-    stats.bytes += size
   }
 }
 
@@ -316,70 +235,17 @@ export interface CloneReport {
   target: BaseSource
   /** 复制的文件数 */
   files: number
-  /** 其中硬链接数与复制数 */
-  linked: number
   copied: number
   bytes: number
   /** 克隆后仍然缺失/损坏的顶层包（空 = 正常） */
   broken: string[]
-  /** 母版未变动、直接跳过复制 */
-  skipped: boolean
-}
-
-/**
- * 母版内容指纹。
- *
- * 用途只有一个：**母版没变就别再复制一遍**。跨盘复制 474 MB 实测 14.5 秒、
- * 同盘硬链接约 2 秒 —— 每次启动都付这个代价没有必要，因为绝大多数启动
- * 母版根本没被动过。
- *
- * 取三样：`package.json` 与 `pnpm-lock.yaml` 的内容哈希（插件集合与版本由它们决定）
- * + `node_modules` 顶层条目数（能发现"文件被删了一半"这类不一致）。
- */
-function baseFingerprint(base: string): string {
-  const hash = createHash('sha256')
-  for (const name of ['package.json', 'pnpm-lock.yaml']) {
-    const file = join(base, name)
-    hash.update(name)
-    try {
-      hash.update(readFileSync(file))
-    } catch {
-      hash.update('-')
-    }
-  }
-  const modules = join(base, 'node_modules')
-  let entries = 0
-  try {
-    entries = readdirSync(modules).length
-  } catch {
-    entries = 0
-  }
-  hash.update(`|${entries}`)
-  return hash.digest('hex')
-}
-
-/** 目标 profile 上次克隆时的指纹；读不到返回空串 */
-function readCloneMark(target: string): string {
-  try {
-    const raw = JSON.parse(readFileSync(join(target, CLONE_MARK), 'utf8')) as { fingerprint?: unknown }
-    return typeof raw.fingerprint === 'string' ? raw.fingerprint : ''
-  } catch {
-    return ''
-  }
-}
-
-/** 源与目标是否在同一个盘符（决定能不能用硬链接） */
-function sameVolume(a: string, b: string): boolean {
-  return a.slice(0, 2).toLowerCase() === b.slice(0, 2).toLowerCase()
 }
 
 /**
  * 母版 → 目标 profile。每次启动前调用。
  *
- * 三种情况：
- *   ① 母版指纹与上次克隆时相同，且目标 `node_modules` 还在 → **直接跳过**（0 秒）
- *   ② 同盘 → 逐文件硬链接（约 2 秒，不额外占盘）
- *   ③ 跨盘 → `cpSync` 原生复制（实测 14.5 秒；逐文件 `copyFileSync` 要 27.6 秒）
+ * 每次都先移除目标 node_modules，再从母版完整克隆。
+ * 所有磁盘统一异步复制，文件内容与母版独立。
  *
  * @throws 母版未初始化时抛出（调用方负责引导用户先选基线）
  */
@@ -396,9 +262,7 @@ export async function cloneBaseToProfile(
   const dest = profileDir(target)
   mkdirSync(dest, { recursive: true })
 
-  const fingerprint = baseFingerprint(base)
   const destModules = join(dest, 'node_modules')
-  const skip = readCloneMark(dest) === fingerprint && existsSync(join(destModules, '.pnpm'))
 
   // 配置：整目录同步（与母版保持同一套插件描述；`cordis.patch.yml` 单独合并）
   for (const entry of readdirSync(base, { withFileTypes: true })) {
@@ -414,8 +278,7 @@ export async function cloneBaseToProfile(
         await copyFile(from, to)
       }
     } catch (cause) {
-      // 单个条目失败不该让整次启动失败（典型是目标端文件被占用）
-      onProgress(`同步 ${entry.name} 失败：${cause instanceof Error ? cause.message : String(cause)}`)
+      throw new Error(`同步 ${entry.name} 失败：${cause instanceof Error ? cause.message : String(cause)}`)
     }
   }
 
@@ -427,50 +290,32 @@ export async function cloneBaseToProfile(
     try {
       writeFileSync(targetPatch, mergePatch(baseText, targetText), 'utf8')
     } catch (cause) {
-      onProgress(`补丁层合并失败（不影响插件本体）：${cause instanceof Error ? cause.message : String(cause)}`)
+      throw new Error(`补丁层合并失败：${cause instanceof Error ? cause.message : String(cause)}`)
     }
-  }
-
-  if (skip) {
-    onProgress(`母版未变动，${target} 的插件跳过复制`)
-    return { target, files: 0, linked: 0, copied: 0, bytes: 0, broken: [], skipped: true }
   }
 
   // node_modules：整棵重建（含 .pnpm，否则符号链接会断）
   await rm(destModules, { recursive: true, force: true })
   const sourceModules = join(base, 'node_modules')
-  const stats = { files: 0, linked: 0, copied: 0, bytes: 0 }
+  const stats = { files: 0, copied: 0, bytes: 0 }
 
   if (existsSync(sourceModules)) {
-    if (sameVolume(base, dest)) {
-      onProgress(`正在把母版的插件硬链接到 ${target}…`)
-      mkdirSync(destModules, { recursive: true })
-      cloneTree(sourceModules, destModules, stats)
-    } else {
-      /*
-       * 跨盘：硬链接必定 EXDEV，直接走原生递归复制（比逐文件快一倍）。
-       * **必须 `await cp`**，不能 `cpSync` —— 474 MB 同步复制会把主进程占满十几秒，
-       * 界面在此期间完全无响应（用户点按钮得不到任何反馈，看起来就是"点了没动静"）。
-       */
-      onProgress(`母版在另一个盘，正在复制插件到 ${target}（约十几秒）…`)
-      await cp(sourceModules, destModules, { recursive: true, verbatimSymlinks: true })
-      const size = dirSize(destModules)
-      stats.files = countFiles(destModules)
-      stats.copied = stats.files
-      stats.bytes = size
-    }
+    onProgress(`正在从母版完整复制插件到 ${target}…`)
+    await cp(sourceModules, destModules, { recursive: true, verbatimSymlinks: true })
+    stats.files = countFiles(destModules)
+    stats.copied = stats.files
+    stats.bytes = dirSize(destModules)
   }
 
   // 校验：每个顶层包（含 @scope 下的）必须能读到 package.json
   const broken = findBrokenPackages(destModules)
-
-  writeFileSync(join(dest, CLONE_MARK), `${JSON.stringify({ fingerprint, at: new Date().toISOString() }, null, 2)}\n`, 'utf8')
+  if (broken.length > 0) throw new Error(`克隆后插件不完整：${broken.join('、')}`)
 
   onProgress(
-    `已同步 ${target}：${stats.files} 个文件（硬链接 ${stats.linked} / 复制 ${stats.copied}），` +
+    `已同步 ${target}：${stats.files} 个文件（独立复制 ${stats.copied}），` +
       `${Math.round(stats.bytes / 1024 / 1024)} MB`
   )
-  return { target, ...stats, broken, skipped: false }
+  return { target, ...stats, broken }
 }
 
 /** 递归统计文件数（跨盘复制后用，只为给出一个可读的进度数字） */
@@ -519,7 +364,16 @@ function dirSize(dir: string): number {
   return total
 }
 
-/** 找出 `node_modules` 里读不到 `package.json` 的包（含 `@scope/name` 两层） */
+/**
+ * 找出 `node_modules` 里读不到 `package.json` 的包（含 `@scope/name` 两层）。
+ *
+ * **所有点开头的条目都跳过**：`.bin` / `.pnpm` / `.ignored` /
+ * `.pnpm-workspace-state-v1.json` 之类是包管理器的元数据，不是插件包。
+ * pnpm 会把被忽略的可选依赖放进 `.ignored`，那里没有 `package.json` ——
+ * 以前只排除了 `.bin` 与 `.pnpm`，于是 `.ignored` 被当成"损坏的包"，
+ * 在其他机器上直接把启动拦了下来（终端报"克隆后插件不完整：.ignored"）。
+ * 真实 npm 包名不允许以点开头，所以这个判据不会漏掉真包。
+ */
 function findBrokenPackages(modulesDir: string): string[] {
   const broken: string[] = []
   let entries
@@ -529,7 +383,7 @@ function findBrokenPackages(modulesDir: string): string[] {
     return broken
   }
   for (const entry of entries) {
-    if (entry.name === '.bin' || entry.name === '.pnpm') continue
+    if (entry.name.startsWith('.')) continue
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
     if (entry.name.startsWith('@')) {
       // scope 目录：下钻一层才是真正的包

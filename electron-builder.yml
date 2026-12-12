@@ -21,11 +21,20 @@ files:
   - '!**/{.editorconfig,.gitignore,.npmrc,README.md,DEVELOPING.md}'
   - '!**/{tsconfig.json,tsconfig.node.json,tsconfig.web.json,electron.vite.config.ts,electron-builder.yml}'
   - '!scripts/**'
+  - '!resources/runtime/**'
 
 asar: true
 
+# 外部可执行文件放在 ASAR 外，快照始终按绝对路径调用。
+extraResources:
+  - from: resources/runtime
+    to: runtime
+    filter:
+      - zstd.exe
+      - ZSTD-LICENSE
+
 # 自带 Node 运行时：落到 <安装目录>/node/node.exe —— 正是 src/main/runtime.ts 找的位置
-# （解析顺序：DSH_NODE 环境变量 → PATH → 这里）。用户机器上没装 Node 也能跑。
+# （运行时解析：SESAME_NODE 显式指定 → 这里；不会回退到系统 PATH）。
 # 文件由 scripts/bundle-node.mjs 生成到 node-bundle/（该目录不入库，88MB 的二进制不该进 git）。
 extraFiles:
   - from: node-bundle/node

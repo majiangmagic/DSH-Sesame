@@ -2,6 +2,7 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { repoOfSpec } from '@utils/pluginTarget'
 import { pluginBaseDir } from '../../platform/paths'
+import { autoSnapshotBefore } from './guard'
 import { addToBundles, allowBuildFor, removeFromBundles, runPnpm, type PnpmOutcome } from './localPnpm'
 
 /**
@@ -222,6 +223,7 @@ export async function installPlugin(
     return
   }
 
+  await autoSnapshotBefore('安装插件 ' + target)
   const outcome = await addWithRollback(dir, target, (line) => progressLine(line, onProgress))
   if (outcome.code !== 0) {
     throw new Error(`安装 ${target} 失败（退出码 ${outcome.code}）：\n${outcome.tail.slice(-10).join('\n')}`)
@@ -276,6 +278,7 @@ export async function uninstallPlugin(
    *
    * 卸载**不引入任何新包**，绕过发布年龄策略没有供应链风险。
    */
+  await autoSnapshotBefore('卸载插件 ' + packageName)
   const outcome = await runPnpm(dir, ['remove', packageName], (line) => progressLine(line, onProgress))
   if (outcome.code !== 0) {
     throw new Error(`卸载 ${packageName} 失败（退出码 ${outcome.code}）：\n${outcome.tail.slice(-10).join('\n')}`)
@@ -334,6 +337,7 @@ export async function updatePlugin(
    * 它遇到刚发布的版本会**静默保留旧版本、退出码 0**，不关掉就会出现"点了更新、版本没变"。
    */
   const addSpec = `${packageName}@${target}`
+  await autoSnapshotBefore('升级插件 ' + packageName)
   const outcome = await addWithRollback(dir, addSpec, (line) => progressLine(line, onProgress))
 
   if (outcome.code !== 0) {

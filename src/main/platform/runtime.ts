@@ -2,6 +2,9 @@ import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { app } from 'electron'
+import { satisfies } from 'semver'
+
+const DSH_NODE_RANGE = '^24.22.3 || >=26.13.1'
 
 /**
  * 找一个**真正的 Node 运行时**来跑 dsh。
@@ -20,13 +23,12 @@ import { app } from 'electron'
  *
  * 用真正的 `node.exe` 跑同一份 bin.js，**1.8 秒就打印 `dsh web: http://…`**。
  *
- * 顺序：`SESAME_NODE` → 应用自带的 `<app>/node/node.exe` → PATH 上的 node。
- * 自带运行时是给"用户机器上没装 Node"准备的（同类启动器常这么做），现在还没有，
- * 所以找不到时会明确报错，而不是退化成一个必然失败的启动。
+ * 顺序：`SESAME_NODE` 显式覆盖 → 应用自带的 `<app>/node/node.exe`。
+ * 不扫描系统 PATH，发布包应始终使用随包校验过的 Node。
  */
 export interface NodeRuntime {
   path: string
-  kind: 'env' | 'path' | 'bundled'
+  kind: 'env' | 'bundled'
 }
 
 /** 自带运行时：<app>/node/node.exe（打包后即 exe 旁边的 node/） */
@@ -103,7 +105,7 @@ export function nodeOptionsValue(): string {
 }
 
 /**
- * 校验候选确实是 Node，**并且能吃下我们要注入的 `NODE_OPTIONS`**。
+ * 校验候选满足 dsh 的 Node 版本范围，并且能吃下我们要注入的 `NODE_OPTIONS`。
  *
  * 为什么连 NODE_OPTIONS 一起验：`NODE_OPTIONS` 是**白名单机制** —— 出现不被允许的参数时，
  * node 不是忽略它，而是**拒绝启动**（实测退出码 9，报
@@ -111,8 +113,8 @@ export function nodeOptionsValue(): string {
  * 不能假设用户机器上那个一定接受。所以把这件事**在探测阶段就问清楚**：不合格的候选直接跳过，
  * 由后面的候选顶上 —— 而不是等 spawn 出来一个死进程。
  *
- * 只认形如 `v24.19.0` 的输出：Electron 的 `electron.exe --version` 打印 `v44.4.5` 也长得像，
- * 所以光看"能跑"不够；但真正的判据（V8 指纹）只有启动时才知道，这里只排除明显不对的。
+ * Electron 的 `electron.exe --version` 也会打印形如 `v44.4.5` 的版本，因此还要校验 Node 范围。
+ * 真正的判据（V8 指纹）只有启动时才知道，这里先排除不兼容的版本和 NODE_OPTIONS。
  */
 function probe(path: string): string | null {
   try {
@@ -124,7 +126,7 @@ function probe(path: string): string | null {
       env: { ...process.env, NODE_OPTIONS: nodeOptionsValue() }
     })
     const version = out.trim()
-    return /^v\d+\.\d+\.\d+/.test(version) ? version : null
+    return /^v\d+\.\d+\.\d+$/.test(version) && satisfies(version, DSH_NODE_RANGE) ? version : null
   } catch {
     return null
   }
@@ -163,7 +165,7 @@ export function requireNode(): NodeRuntime & { version: string } {
     throw new Error(
       '找不到 Node 运行时，无法启动 dsh。\n' +
         '原因：dsh 的加载器钩子会检查 V8 指纹，不接受 Electron 自带的那个 V8，必须用真正的 node.exe。\n' +
-        '解决：装一个 Node（https://nodejs.org）并确保 `node` 在 PATH 上，或用 SESAME_NODE 环境变量指定 node.exe 的完整路径。'
+        '解决：重新安装包含内置 Node 的启动器，或用 SESAME_NODE 环境变量指定兼容的 node.exe 完整路径。'
     )
   }
   return node

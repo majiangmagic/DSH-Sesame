@@ -93,6 +93,19 @@ export function currentRun(): RunState | null {
   return { version: current.version, status: current.status, url: current.url }
 }
 
+/**
+ * 当前在跑的是哪一端。`null` = 都没在跑。
+ *
+ * 与 `currentRun()` 分开是有意的：那个函数返回的 `url` 在桌面端恒为 null
+ * （桌面端没有"就绪地址"，它由自己的窗口加载），只看 url 无法区分
+ * "桌面端在跑"和"网页端还没就绪"。对外接口需要这个区别才能去正确的地方取 token。
+ */
+export function currentSurface(): 'web' | 'desktop' | null {
+  if (desktopProc !== null) return 'desktop'
+  if (current !== null) return 'web'
+  return null
+}
+
 /** 最近的输出尾巴（诊断用，也让"启动失败"能给出真实原因） */
 export function runTail(): string[] {
   return current?.tail.slice(-60) ?? []
@@ -344,10 +357,10 @@ async function startVersionInner(
      *
      * 以前这里是「web 的插件逐个 remove + add 到桌面端」—— 8 个插件 16 次 pnpm 往返，
      * 每次启动等 2~3 分钟。现在母版是唯一写入点，profile 只是副本，整棵 node_modules
-     * 克隆（同盘硬链接）几秒完成。
+     * 完整独立复制，不共享普通文件。
      *
      * 必须在**启动之前**做 —— 桌面端跑起来就持有 profile 写锁。
-     * 克隆失败**不阻断启动**：桌面端本身是好的，只是插件没跟上（会写进终端页）。
+     * 克隆失败会阻断启动，避免使用未同步的插件。
      */
     try {
       onDesktopProgress?.({ phase: 'install', text: '正在从插件母版同步到桌面端…' })
@@ -357,13 +370,14 @@ async function startVersionInner(
       })
       pushTagged(
         '桌面端',
-        `插件已从母版同步：${report.files} 个文件（硬链接 ${report.linked} / 复制 ${report.copied}）`
+        `插件已从母版同步：${report.files} 个文件（独立复制 ${report.copied}）`
       )
       if (report.broken.length > 0) {
         pushTagged('桌面端', `这些包不完整：${report.broken.join('、')}（建议在母版里重装）`)
       }
     } catch (cause) {
-      pushTagged('桌面端', '从母版同步失败（不影响启动）：' + (cause instanceof Error ? cause.message : String(cause)))
+      pushTagged('桌面端', '从母版同步失败：' + (cause instanceof Error ? cause.message : String(cause)))
+      throw cause
     }
 
     /*
@@ -456,7 +470,7 @@ async function startVersionInner(
    * 表现是"插件全没了"，比启动失败更难排查。
    */
   const cloneReport = await cloneBaseToProfile('web', (text) => pushTagged('web', text))
-  pushTagged('web', `插件已从母版同步：${cloneReport.files} 个文件（硬链接 ${cloneReport.linked} / 复制 ${cloneReport.copied}）`)
+  pushTagged('web', `插件已从母版同步：${cloneReport.files} 个文件（独立复制 ${cloneReport.copied}）`)
   if (cloneReport.broken.length > 0) {
     pushTagged('web', `这些包不完整：${cloneReport.broken.join('、')}（建议在母版里重装）`)
   }

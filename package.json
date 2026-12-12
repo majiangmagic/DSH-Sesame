@@ -1,6 +1,6 @@
 {
   "name": "dsh-sesame",
-  "version": "0.2.9",
+  "version": "0.3.3",
   "private": true,
   "description": "DSH-Sesame —— dsh 的桌面启动器（Electron + Vue 3 + TypeScript）",
   "author": "DSH-Sesame",
@@ -42,9 +42,10 @@
     "electron-winstaller@5.4.0": true
   },
   "dependencies": {
-    "dshmarket": "1.73.19",
+    "dshmarket": "1.88.1",
     "pinia": "^4.0.3",
     "semver": "^7.8.5",
+    "tar": "7.5.23",
     "vue": "^3.5.43",
     "vue-i18n": "^11.4.12",
     "vue-router": "^5.3.1"

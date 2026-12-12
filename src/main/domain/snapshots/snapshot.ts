@@ -37,12 +37,12 @@
  * 那两版存在硬盘上的硬链接快照，**新建一律走 tar**。
  * ═══════════════════════════════════════════════════════════════════════════
  */
-import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
-import { copyFile, link, lstat, mkdir, readdir, readlink, rm, symlink } from 'node:fs/promises'
+import { cp, lstat, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { dshHome } from '../../platform/dshHome'
+import { createModulesArchive as tarCreate, extractModulesArchive as tarExtract } from '../../platform/snapshotArchive'
 import { dataRoot, pluginBaseDir } from '../../platform/paths'
 import { readSettings } from '../../platform/settings'
 /*
@@ -210,134 +210,6 @@ async function fingerprintOf(dir: string): Promise<string> {
   return h.digest('hex')
 }
 
-/**
- * 把整个 node_modules 打成一个 tgz。
- *
- * 用**系统自带的 tar**（Win10+ 都有）：比 PowerShell 的 Compress-Archive 快很多，
- * 支持长路径，而且不用为此引一个新依赖进来。
- */
-/**
- * 把一棵目录树用**硬链接**复制到目标（同盘专用）。
- *
- * 3 万个文件实测 2 秒左右，而 tar 压缩要 23 秒。快照排在每次装 / 卸 / 更新插件
- * **之前**，这 20 秒差距就是"点了没反应"和"立刻开始"的区别。
- *
- * 跨盘时硬链接必 EXDEV，由调用方改用 tar；这里对单个文件的链接失败退回复制。
- */
-async function linkTree(src: string, dst: string): Promise<void> {
-  await mkdir(dst, { recursive: true })
-  const entries = await readdir(src, { withFileTypes: true })
-  for (const entry of entries) {
-    const from = join(src, entry.name)
-    const to = join(dst, entry.name)
-    if (entry.isDirectory()) {
-      await linkTree(from, to)
-      continue
-    }
-    if (entry.isSymbolicLink()) {
-      try {
-        await symlink(await readlink(from), to)
-      } catch {
-        // 重建不了就跳过：快照里少一个入口不影响整体
-      }
-      continue
-    }
-    try {
-      await link(from, to)
-    } catch {
-      try {
-        await copyFile(from, to)
-      } catch {
-        // 单个文件失败不阻断整次快照
-      }
-    }
-  }
-}
-
-async function tarCreate(profileDirPath: string, outFile: string): Promise<void> {
-  /*
-   * **必须异步**。原来用 spawnSync —— 它会阻塞主进程直到 tar 退出：
-   * 打包 323 MB 的 node_modules 实测约 20 秒，这 20 秒里窗口不重绘、
-   * 按钮无响应（用户反馈"点一下总是卡一下"就是它）。
-   * 换成 spawn + Promise 后主进程只等事件，界面保持响应。
-   */
-  await new Promise<void>((resolve, reject) => {
-    /*
-     * `stdio` 里 stdin 必须显式 **ignore**。
-     *
-     * 默认 `spawn` 会把 stdin 造成一条**打开的管道**。bsdtar 在 stdin 不是终端时
-     * 会认为"可能要从管道读输入"，于是压缩完不退出、一直等 EOF —— 在启动器里
-     * 表现就是"快照永远打不完"（实测：命令行直接跑 17 秒，Electron 里跑两分钟
-     * 还在转）。命令行能复现不了，因为那里 stdin 是控制台不是管道。
-     */
-    const child = spawn(
-      'tar',
-      [
-        '-cf',
-        outFile,
-        /*
-         * **zstd**，实测最快：
-         *
-         *   同一母版（476 MB / 29611 文件）
-         *   gzip 默认（-6）   19.1 秒 → 185 MB
-         *   gzip level 1       9.1 秒 → 200 MB
-         *   zstd               5.1 秒 → 175 MB   ← 用这个
-         *
-         * 又快又小。格式仍是单个 tar 压缩包（只是压缩算法从 gzip 变 zstd），
-         * 解压端用 `tar -xf`（bsdtar 按文件头自动识别），**新旧包都能解**。
-         */
-        '--zstd',
-        '-C',
-        profileDirPath,
-        'node_modules'
-      ],
-      {
-        windowsHide: true,
-        /*
-         * stdin 必须显式 **ignore**。
-         *
-         * 默认 spawn 会给 stdin 一条**打开的管道**。bsdtar 在 stdin 不是终端时会认为
-         * "可能要从管道读输入"，于是压完不退出、一直等 EOF —— 在启动器里表现就是
-         * "快照永远打不完"，产物停在 0 字节（实测用户机器上就是这样）。
-         * 命令行能复现不了：那里 stdin 是控制台，不是管道。
-         */
-        stdio: ['ignore', 'pipe', 'pipe']
-      }
-    )
-    let err = ''
-    child.stderr?.on('data', (b: Buffer) => { err += String(b) })
-    child.on('error', reject)
-    child.on('close', (code) => {
-      if (code === 0) resolve()
-      else reject(new Error(`打包 node_modules 失败（tar 退出码 ${code}）：${err.slice(0, 200)}`))
-    })
-  })
-}
-
-/** 把 tgz 解回 profile 目录（同名覆盖） */
-async function tarExtract(file: string, intoDir: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    /*
-     * `-xf` 而**不是** `-xzf`：bsdtar 会按文件头自动识别压缩格式。
-     *
-     * 快照现在用 zstd 压（见 tarCreate），但硬盘上还有旧的 gzip 包 ——
-     * `-xzf` 会把 zstd 包当成坏的 gzip 直接报错，`-xf` 两种都能解。
-     */
-    const child = spawn('tar', ['-xf', file, '-C', intoDir], {
-      windowsHide: true,
-      // 同 tarCreate：stdin 必须关掉，否则可能等 EOF 不退出
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
-    let err = ''
-    child.stderr?.on('data', (b: Buffer) => { err += String(b) })
-    child.on('error', reject)
-    child.on('close', (code) => {
-      if (code === 0) resolve()
-      else reject(new Error(`解包失败（tar 退出码 ${code}）：${err.slice(0, 200)}`))
-    })
-  })
-}
-
 function sha256Of(file: string): string {
   return createHash('sha256').update(readFileSync(file)).digest('hex')
 }
@@ -495,11 +367,11 @@ export async function restoreSnapshot(id: string): Promise<RestoreResult> {
   if (manifest.modules) {
     const mod = manifest.modules
     if (mod.dir !== undefined) {
-      // 硬链接形态：直接反向链接回母版（先清空现有 node_modules）
+      // 旧目录快照兼容：独立复制回母版（先清空现有 node_modules）
       const from = join(src, mod.dir)
       if (existsSync(from)) {
         await rm(join(dest, 'node_modules'), { recursive: true, force: true })
-        await linkTree(from, join(dest, 'node_modules'))
+        await cp(from, join(dest, 'node_modules'), { recursive: true, verbatimSymlinks: true })
         modulesRestored = true
       }
     } else if (mod.file !== undefined) {
