@@ -25,8 +25,8 @@ import { createStreamDecoder } from '../../platform/textDecode'
  * 从源码编译它等于重跑官方发版流水线（自定义 Electron 发行版 + 签名 + PowerShell 安装器脚本），
  * 普通机器跑不起来；下载官方已编译产物才是可行路径。
  *
- * 版本与 dsh 同号：`deepseek-harness-<版本>-win-x64.exe`。选中的 dsh 版本没有对应 desktop 时，
- * 下载会 404，这里把它转成一句明确的错误。
+ * 版本与 dsh 同号：`deepseek-harness-<版本>-win-x64.exe`。官方稳定通道使用 `stable/`，
+ * 较早的安装包也可能在通道目录之外。
  */
 
 /** 桌面端启动过程的粗粒度进度 */
@@ -64,32 +64,29 @@ function appDir(version: string): string {
 function appExe(version: string): string {
   return join(appDir(version), PRODUCT_EXE)
 }
-function desktopUrl(version: string): string {
-  return `${ORIGIN}/dsh-desk/bin/win-x64/deepseek-harness-${version}-win-x64.exe`
-}
-
 function mb(bytes: number): string {
   return (bytes / 1024 / 1024).toFixed(0)
 }
 
-/** 「该版本没有桌面端」这一类错误重试没有意义 */
-const NO_DESKTOP_RE = /没有对应的桌面端/
-
 /**
  * 单次下载，走 **Electron 的 `net`（Chromium 网络栈）**。
+ * HTTP 404 返回 false，让调用方尝试另一个路径。
  *
  * 为什么不用 Node 的 `fetch`：undici 不认系统代理、也不认 Windows 证书库。挂了代理 / TUN 做
  * TLS 中间人的机器上，它会以 `TypeError: fetch failed` 收场、且不给任何原因（本启动器给 dsh 传
  * `--use-system-ca` 要解决的正是同一类问题）。Chromium 的网络栈天然走系统代理与系统证书库，
  * 是 Electron 主进程里做下载的正确选择。
  */
-function downloadOnce(version: string, onProgress: (p: DesktopProgress) => void): Promise<void> {
-  const url = desktopUrl(version)
+function downloadOnce(
+  url: string,
+  version: string,
+  onProgress: (p: DesktopProgress) => void
+): Promise<boolean> {
   const final = installerPath(version)
   mkdirSync(dirname(final), { recursive: true })
   const tmp = `${final}.part`
 
-  return new Promise<void>((resolve, reject) => {
+  return new Promise<boolean>((resolve, reject) => {
     const request = net.request(url)
 
     request.on('error', (error: Error) => {
@@ -106,7 +103,7 @@ function downloadOnce(version: string, onProgress: (p: DesktopProgress) => void)
 
       if (status === 404) {
         stream.resume()
-        reject(new Error(`版本 ${version} 没有对应的桌面端。`))
+        resolve(false)
         return
       }
       if (status !== 200) {
@@ -156,7 +153,7 @@ function downloadOnce(version: string, onProgress: (p: DesktopProgress) => void)
               }
             }
             renameSync(tmp, final)
-            resolve()
+            resolve(true)
           } catch (error) {
             reject(error instanceof Error ? error : new Error(String(error)))
           }
@@ -168,30 +165,33 @@ function downloadOnce(version: string, onProgress: (p: DesktopProgress) => void)
   })
 }
 
-/** 下载安装包到版本目录，带进度与重试。404（该版本没有桌面端）不重试。 */
+/** 先尝试稳定通道，只有 404 才回退到旧路径。 */
 async function download(version: string, onProgress: (p: DesktopProgress) => void): Promise<void> {
-  onProgress({ phase: 'download', text: '首次启动桌面端需要下载安装包（约 276 MB）…' })
+  onProgress({ phase: 'download', text: '首次启动桌面端需要下载安装包…' })
 
-  let lastError: unknown
+  const base = `${ORIGIN}/dsh-desk/bin/win-x64`
+  const file = `deepseek-harness-${version}-win-x64.exe`
   for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
     try {
-      await downloadOnce(version, onProgress)
-      onProgress({ phase: 'download', text: '桌面端下载完成' })
-      return
-    } catch (error) {
-      lastError = error
-      const text = error instanceof Error ? error.message : String(error)
-      if (NO_DESKTOP_RE.test(text)) throw error
-      if (attempt < DOWNLOAD_ATTEMPTS) {
-        onProgress({
-          phase: 'download',
-          text: `下载失败（${text}），正在重试 ${attempt}/${DOWNLOAD_ATTEMPTS - 1}…`
-        })
-        await new Promise((resolve) => setTimeout(resolve, 1500 * attempt))
+      const downloaded =
+        (await downloadOnce(`${base}/stable/${file}`, version, onProgress)) ||
+        (await downloadOnce(`${base}/${file}`, version, onProgress))
+      if (downloaded) {
+        onProgress({ phase: 'download', text: '桌面端下载完成' })
+        return
       }
+    } catch (error) {
+      if (attempt === DOWNLOAD_ATTEMPTS) throw error
+      const text = error instanceof Error ? error.message : String(error)
+      onProgress({
+        phase: 'download',
+        text: `下载失败（${text}），正在重试 ${attempt}/${DOWNLOAD_ATTEMPTS - 1}…`
+      })
+      await new Promise((resolve) => setTimeout(resolve, 1500 * attempt))
+      continue
     }
+    throw new Error(`版本 ${version} 没有对应的桌面端。`)
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError))
 }
 
 /**
