@@ -58,6 +58,16 @@ export interface SnapshotModules {
   dir?: string
   bytes: number
   sha256?: string
+  /** Windows pnpm junctions omitted from the tar stream and recreated after extraction. */
+  links?: SnapshotModuleLink[]
+}
+
+export interface SnapshotModuleLink {
+  /** Path relative to node_modules, using forward slashes. */
+  path: string
+  /** Target path relative to node_modules, using forward slashes. */
+  target: string
+  type: 'junction' | 'file'
 }
 
 export interface RestoreResult {

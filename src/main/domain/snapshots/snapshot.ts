@@ -181,21 +181,7 @@ async function fingerprintOf(dir: string): Promise<string> {
    *
    * 用 `fs.promises` 而不是 `readdirSync`：IO 等待期间主进程仍能处理事件。
    */
-  const records: string[] = []
-  const statLimit = 16
-  let activeStats = 0
-  const waitingStats: Array<() => void> = []
-  const statLimited = async (path: string): Promise<Awaited<ReturnType<typeof lstat>>> => {
-    if (activeStats >= statLimit) await new Promise<void>((resolve) => waitingStats.push(resolve))
-    activeStats += 1
-    try {
-      return await lstat(path)
-    } finally {
-      activeStats -= 1
-      waitingStats.shift()?.()
-    }
-  }
-
+  const h = createHash('sha256')
   const walk = async (cur: string, rel: string): Promise<void> => {
     let entries: string[]
     try {
@@ -203,30 +189,24 @@ async function fingerprintOf(dir: string): Promise<string> {
     } catch {
       return
     }
-    for (let offset = 0; offset < entries.length; offset += 128) {
-      const batch = entries.slice(offset, offset + 128)
-      await Promise.all(batch.map(async (name) => {
-        const full = join(cur, name)
-        const r = rel === '' ? name : `${rel}/${name}`
-        let st: Awaited<ReturnType<typeof lstat>>
-        try {
-          st = await statLimited(full)
-        } catch {
-          return
-        }
-        if (st.isDirectory()) {
-          records.push(`D${r}\n`)
-          await walk(full, r)
-        } else {
-          records.push(`F${r}|${st.size}|${Math.round(Number(st.mtimeMs))}\n`)
-        }
-      }))
+    for (const name of entries) {
+      const full = join(cur, name)
+      const r = rel === '' ? name : `${rel}/${name}`
+      let st: Awaited<ReturnType<typeof lstat>>
+      try {
+        st = await lstat(full)
+      } catch {
+        continue
+      }
+      if (st.isDirectory()) {
+        h.update(`D${r}\n`)
+        await walk(full, r)
+      } else {
+        h.update(`F${r}|${st.size}|${Math.round(st.mtimeMs)}\n`)
+      }
     }
   }
   await walk(dir, '')
-  records.sort()
-  const h = createHash('sha256')
-  for (const record of records) h.update(record)
   return h.digest('hex')
 }
 
@@ -295,8 +275,13 @@ export async function createSnapshot(trigger: SnapshotTrigger, label = ''): Prom
   let modules: SnapshotModules | null = null
   if (existsSync(modulesDir)) {
     const tgz = join(dest, 'modules.tgz')
-    await tarCreate(src, tgz)
-    modules = { file: 'modules.tgz', bytes: statSync(tgz).size, sha256: sha256Of(tgz) }
+    const links = await tarCreate(src, tgz)
+    modules = {
+      file: 'modules.tgz',
+      bytes: statSync(tgz).size,
+      sha256: sha256Of(tgz),
+      ...(links.length > 0 ? { links } : {})
+    }
   }
 
   const entry: SnapshotEntry = {
@@ -397,7 +382,7 @@ export async function restoreSnapshot(id: string): Promise<RestoreResult> {
     } else if (mod.file !== undefined) {
       const tgz = join(src, mod.file)
       if (existsSync(tgz)) {
-        await tarExtract(tgz, dest)
+        await tarExtract(tgz, dest, mod.links)
         modulesRestored = true
       }
     }
