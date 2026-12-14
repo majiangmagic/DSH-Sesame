@@ -16,7 +16,7 @@ export function snapshotZstd(): string {
 
 /** tar 容器由应用依赖处理，Zstandard 只负责流式压缩，避免依赖系统 tar。 */
 export async function createModulesArchive(source: string, destination: string): Promise<void> {
-  const child = spawn(snapshotZstd(), ['-q', '-3', '-T0', '-c'], {
+  const child = spawn(snapshotZstd(), ['-q', '-3', '-T2', '-c'], {
     windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']
   })
   let stderr = ''
